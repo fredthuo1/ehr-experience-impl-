@@ -1,0 +1,43 @@
+# Workspace junk
+/.metadata/
+/.mule/
+/.tooling/
+/.tooling-apps-cache/
+/.vs/
+
+# Keep these top-level dirs
+!.github/
+!api-specs/
+!postman/
+!scripts/
+!ehr-experience-impl-/
+!README.md
+
+# Env: only commit templates
+/env/*
+!/env/*.example
+!/env/*.properties.example
+
+# Optional root src: keep if real, else ignore
+# Comment out next two lines if you WANT src tracked
+/src/**
+
+# Mule app: ignore build/IDE artifacts
+/ehr-experience-impl-/target/
+/ehr-experience-impl-/logs/
+/ehr-experience-impl-/.project
+/ehr-experience-impl-/.classpath
+/ehr-experience-impl-/.settings/
+/ehr-experience-impl-/.tooling/
+/ehr-experience-impl-/.mule/
+
+# IDEs
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Line endings
+.gitattributes

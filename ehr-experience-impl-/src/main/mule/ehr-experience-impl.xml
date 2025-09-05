@@ -1,0 +1,288 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core" xmlns:http="http://www.mulesoft.org/schema/mule/http"
+  xmlns="http://www.mulesoft.org/schema/mule/core"
+  xmlns:doc="http://www.mulesoft.org/schema/mule/documentation" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+  <configuration-properties file="mule-app.properties" doc:name="App Properties"/>
+
+  <http:listener-config name="HTTP_Listener" doc:name="HTTP Listener config">
+    <http:listener-connection host="0.0.0.0" port="8081"/>
+  </http:listener-config>
+
+  <!-- Dynamic URLs, so no base here -->
+  <http:request-config name="FHIR_Request_Config" doc:name="HTTP Request configuration"/>
+
+  <!-- -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; Shared sub-flow: add CORS headers -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; -->
+  <sub-flow name="add-cors-headers">
+    <ee:transform doc:name="Add CORS headers">
+      <ee:message>
+        <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+var base = attributes
+---
+base update {
+  headers: (base.headers default {}) ++ {
+    "Access-Control-Allow-Origin": p("cors.origin"),
+    "Access-Control-Expose-Headers": "x-correlation-id",
+    "Vary": "Origin"
+  }
+}]]></ee:set-attributes>
+      </ee:message>
+    </ee:transform>
+  </sub-flow>
+
+  <!-- -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; CORS preflight (OPTIONS) -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; -->
+  <flow name="cors-preflight">
+    <http:listener config-ref="HTTP_Listener" path="/ehr/*" allowedMethods="OPTIONS" doc:name="CORS Preflight"/>
+    <!-- FIX: give payload an explicit value -->
+    <set-payload value="" doc:name="Empty body for 204"/>
+    <ee:transform doc:name="204 + CORS headers">
+      <ee:message>
+        <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+{
+  statusCode: 204,
+  headers: {
+    "Access-Control-Allow-Origin": p("cors.origin"),
+    "Access-Control-Allow-Methods": "GET,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "3600",
+    "Vary": "Origin"
+  }
+}]]></ee:set-attributes>
+      </ee:message>
+    </ee:transform>
+  </flow>
+
+  <!-- -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; /ehr/Observation -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; -->
+  <flow name="ehr-experience-implFlow1">
+    <http:listener config-ref="HTTP_Listener" path="/ehr/Observation" doc:name="Listener"/>
+
+    <!-- Retry once on 5xx/timeout/connectivity -->
+    <until-successful maxRetries="1" millisBetweenRetries="500" doc:name="Retry once">
+      <http:request method="GET" doc:name="FHIR Request: Observation"
+                    config-ref="FHIR_Request_Config"
+                    responseTimeout="10000"
+                    url="#[p('fhir.base') ++ '/Observation?patient=' ++ attributes.queryParams.patient ++ '&amp;_count=10&amp;_sort=-date']">
+        <http:headers><![CDATA[#[{'Accept': 'application/fhir+json'}]]]></http:headers>
+      </http:request>
+
+      <!-- Trigger retry on upstream 5xx -->
+      <choice>
+        <when expression="#[(attributes.statusCode default 200) >= 500]">
+          <raise-error type="RETRY:SERVER_5XX" description="Upstream 5xx from FHIR server"/>
+        </when>
+      </choice>
+    </until-successful>
+
+    <ee:transform doc:name="Transform → ObservationList">
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var entries = (payload.entry default [])
+---
+{
+  count: sizeOf(entries),
+  items: entries map (e) -> do {
+    var res     = e.resource default {}
+    var codeObj = res.code default {}
+    var coding0 = (codeObj.coding default [])[0] default {}
+    var vq      = res.valueQuantity default {}
+    var codeStr = (codeObj.text default (coding0.display default null))
+    var valueStr =
+      if (vq.value != null) (vq.value as String)
+      else if ((res.valueString default null) != null) res.valueString
+      else ((res.valueCodeableConcept default {}).text default null)
+    ---
+    {
+      code: codeStr,
+      value: valueStr,
+      unit: vq.unit,
+      effectiveDateTime: res.effectiveDateTime
+    }
+  }
+}
+]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+
+    <flow-ref name="add-cors-headers"/>
+
+    <error-handler>
+      <!-- FIX: split error types -->
+      <on-error-propagate type="HTTP:CONNECTIVITY" doc:name="Upstream connectivity">
+        <ee:transform doc:name="502 JSON">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Upstream FHIR server unavailable", detail: (error.description default "Connectivity") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 502 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+
+      <on-error-propagate type="HTTP:TIMEOUT" doc:name="Upstream timeout">
+        <ee:transform doc:name="504 JSON">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Upstream timeout", detail: (error.description default "Timeout") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 504 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+
+      <on-error-propagate type="RETRY:SERVER_5XX" doc:name="Upstream 5xx after retry">
+        <ee:transform doc:name="502 JSON (5xx)">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Upstream FHIR server 5xx", detail: (error.description default "Server error") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 502 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+
+      <on-error-propagate doc:name="Catch-all 500">
+        <ee:transform doc:name="500 JSON">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Internal error", detail: (error.description default "Unexpected error") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 500 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+    </error-handler>
+  </flow>
+
+  <!-- -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; /ehr/Patient/{id} -&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45;&#45; -->
+  <flow name="ehr-experience-implFlow">
+    <http:listener config-ref="HTTP_Listener" path="/ehr/Patient/{id}" doc:name="Listener"/>
+
+    <until-successful maxRetries="1" millisBetweenRetries="500" doc:name="Retry once">
+      <http:request method="GET" doc:name="FHIR Request: Patient"
+                    config-ref="FHIR_Request_Config"
+                    responseTimeout="10000"
+                    url="#[p('fhir.base') ++ '/Patient/' ++ attributes.uriParams.id]">
+        <http:headers><![CDATA[#[{'Accept': 'application/fhir+json'}]]]></http:headers>
+      </http:request>
+
+      <choice>
+        <when expression="#[(attributes.statusCode default 200) >= 500]">
+          <raise-error type="RETRY:SERVER_5XX" description="Upstream 5xx from FHIR server"/>
+        </when>
+      </choice>
+    </until-successful>
+
+    <ee:transform doc:name="Transform → PatientSummary">
+      <ee:message>
+        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+var names =
+  (payload.name default [])
+    map (n) -> ((n.given default []) joinBy " ")
+               ++ (if ((n.family default null) != null) " " ++ n.family else "")
+---
+{
+  id: (payload.id as String) default null,
+  name: if (sizeOf(names) > 0) names[0] else null,
+  birthDate: payload.birthDate,
+  gender: payload.gender
+}]]></ee:set-payload>
+      </ee:message>
+    </ee:transform>
+
+    <flow-ref name="add-cors-headers"/>
+
+    <error-handler>
+      <on-error-propagate type="HTTP:CONNECTIVITY" doc:name="Upstream connectivity">
+        <ee:transform doc:name="502 JSON">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Upstream FHIR server unavailable", detail: (error.description default "Connectivity") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 502 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+
+      <on-error-propagate type="HTTP:TIMEOUT" doc:name="Upstream timeout">
+        <ee:transform doc:name="504 JSON">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Upstream timeout", detail: (error.description default "Timeout") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 504 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+
+      <on-error-propagate type="RETRY:SERVER_5XX" doc:name="Upstream 5xx after retry">
+        <ee:transform doc:name="502 JSON (5xx)">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Upstream FHIR server 5xx", detail: (error.description default "Server error") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 502 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+
+      <on-error-propagate doc:name="Catch-all 500">
+        <ee:transform doc:name="500 JSON">
+          <ee:message>
+            <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{ error: "Internal error", detail: (error.description default "Unexpected error") }]]></ee:set-payload>
+            <ee:set-attributes><![CDATA[%dw 2.0
+output application/java
+---
+attributes update { statusCode: 500 }]]></ee:set-attributes>
+          </ee:message>
+        </ee:transform>
+        <flow-ref name="add-cors-headers"/>
+      </on-error-propagate>
+    </error-handler>
+  </flow>
+
+</mule>

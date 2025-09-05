@@ -1,0 +1,68 @@
+openapi: 3.0.3
+info:
+  title: EHR Experience API (Patient)
+  version: 1.0.0
+paths:
+  /ehr/Patient/{id}:
+    get:
+      summary: Get patient summary
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Patient summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string, nullable: true }
+                  name: { type: string, nullable: true }
+                  birthDate: { type: string, nullable: true }
+                  gender: { type: string, nullable: true }
+              examples:
+                sample:
+                  value: { id: "pat2", name: "Jane Smith", birthDate: "1979-04-11", gender: "female" }
+  /ehr/Observation:
+    get:
+      summary: List observations for a patient
+      parameters:
+        - in: query
+          name: patient
+          required: true
+          schema: { type: string }
+          description: Patient id or typed ref (e.g., "pat2" or "Patient/pat2")
+      responses:
+        '200':
+          description: Observation list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: { type: string, nullable: true }
+                        value: { type: string, nullable: true }
+                        unit: { type: string, nullable: true }
+                        effectiveDateTime: { type: string, nullable: true }
+              examples:
+                sample:
+                  value:
+                    count: 2
+                    items:
+                      - code: "Body Weight"
+                        value: "71.2"
+                        unit: "kg"
+                        effectiveDateTime: "2023-10-30T09:15:00Z"
+                      - code: "Systolic blood pressure"
+                        value: "120"
+                        unit: "mmHg"
+                        effectiveDateTime: "2023-10-28T09:00:00Z"
